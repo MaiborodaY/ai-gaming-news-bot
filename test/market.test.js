@@ -12,6 +12,8 @@ import {
 
 test('fetchMarketSnapshot maps public Bybit and Kraken prices without credentials', async (t) => {
   t.mock.method(console, 'warn', () => {});
+  const newestCandleTime = 1784052000000;
+  t.mock.method(Date, 'now', () => newestCandleTime);
   const requests = [];
   const prices = {
     GRAMUSDT: 3.5,
@@ -25,7 +27,10 @@ test('fetchMarketSnapshot maps public Bybit and Kraken prices without credential
     requests.push({ url, options });
     const parsedUrl = new URL(url);
     if (parsedUrl.hostname === 'api.kraken.com') {
-      const market = parsedUrl.pathname.endsWith('/Ticker') ? { c: ['82.5', '1'] } : [];
+      const market = parsedUrl.pathname.endsWith('/Ticker') ? { c: ['82.5', '1'] }
+        : [0, 1, 24, 168].map((hoursAgo) => [
+          newestCandleTime / 1000 - hoursAgo * 3600, '80', '83', '80', '81'
+        ]);
       return Response.json({ error: [], result: { 'ANTx/USD': market } });
     }
     const pair = parsedUrl.searchParams.get('symbol');
@@ -42,7 +47,6 @@ test('fetchMarketSnapshot maps public Bybit and Kraken prices without credential
       );
     }
 
-    const newestCandleTime = 1784052000000;
     const candles = Array.from({ length: 169 }, (_, index) => [
       String(newestCandleTime - index * 60 * 60 * 1000),
       String(price),

@@ -255,10 +255,16 @@ function formatSignedUsd(value) {
     : 'нет данных';
 }
 
-export function buildMarketChartUrl(snapshot) {
-  const values = snapshot.assets.map((asset) =>
-    Number.isFinite(asset.change24h) ? Number(asset.change24h.toFixed(2)) : null
-  );
+export function buildMarketChartUrl(snapshot, previousSnapshot) {
+  const dailyChanges = snapshot.assets.map((asset) => asset.change24h);
+  const hasDailyChanges = dailyChanges.some(Number.isFinite);
+  const changes = hasDailyChanges ? dailyChanges
+    : snapshot.assets.map((asset) => getChangeSincePrevious(asset, previousSnapshot));
+  const values = changes.map((change) => Number.isFinite(change) ? Number(change.toFixed(2)) : null);
+  if (values.every((value) => value === null)) {
+    return null;
+  }
+
   const chart = {
     type: 'bar',
     data: {
@@ -277,7 +283,7 @@ export function buildMarketChartUrl(snapshot) {
         legend: { display: false },
         title: {
           display: true,
-          text: 'Изменение цены за 24 часа, %',
+          text: hasDailyChanges ? 'Изменение цены за 24 часа, %' : 'Изменение цены с прошлого выпуска, %',
           color: '#f9fafb',
           font: { size: 28, weight: 'bold' }
         }
@@ -344,8 +350,10 @@ export function formatMarketReport(snapshot, previousSnapshot, { compact = false
     `1 ч: ${formatSignedUsd(portfolioChanges.change1h)} • 24 ч: ${formatSignedUsd(portfolioChanges.change24h)} • 7 дн.: ${formatSignedUsd(portfolioChanges.change7d)}`
   ].join('\n') : '';
 
+  const incomplete = snapshot.unavailableAssets?.length
+    || snapshot.assets.some((asset) => !Number.isFinite(asset.change24h));
   return [
-    snapshot.unavailableAssets?.length ? '📊 Рынок · неполные данные' : '📊 Рынок',
+    incomplete ? '📊 Рынок · неполные данные' : '📊 Рынок',
     bitcoinIntro,
     ...assetBlocks,
     ...(snapshot.unavailableAssets?.length ? [`Нет котировок: ${snapshot.unavailableAssets.join(', ')}.`] : []),
