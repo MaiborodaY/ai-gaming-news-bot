@@ -1676,13 +1676,13 @@ async function runMarketReport(env, scheduledTime, { force = false } = {}) {
     }
     const portfolioChanges = calculatePortfolioChanges(snapshot, previousSnapshot, env.MARKET_PORTFOLIO);
     const report = formatMarketReport(snapshot, previousSnapshot, { portfolioChanges });
-    const caption = report.length <= TELEGRAM_PHOTO_CAPTION_LIMIT
+    const chartUrl = buildMarketChartUrl(snapshot, previousSnapshot);
+    const caption = !chartUrl || report.length <= TELEGRAM_PHOTO_CAPTION_LIMIT
       ? report : formatMarketReport(snapshot, previousSnapshot, { compact: true, portfolioChanges });
     let imageMode = 'text';
     let imageError = null;
 
-    if (caption.length <= TELEGRAM_PHOTO_CAPTION_LIMIT) {
-      const chartUrl = buildMarketChartUrl(snapshot);
+    if (chartUrl && caption.length <= TELEGRAM_PHOTO_CAPTION_LIMIT) {
       const chartUrlResult = await sendTelegramPhotoOnly(env, env.FINANCE_CHANNEL_ID, chartUrl, caption);
       if (chartUrlResult.ok) {
         imageMode = 'url';
@@ -1696,7 +1696,8 @@ async function runMarketReport(env, scheduledTime, { force = false } = {}) {
         }
       }
     } else {
-      imageError = 'Market report exceeds Telegram caption limit';
+      imageError = chartUrl
+        ? 'Market report exceeds Telegram caption limit' : 'No market changes available for chart';
     }
 
     if (imageMode === 'text') {

@@ -123,9 +123,13 @@ function harness(t, referenceTime, options = {}) {
       if (options.failKrakenFallback && pair !== 'ANTx/USD') {
         return new Response(null, { status: 503 });
       }
+      const isTicker = parsed.pathname.endsWith('/Ticker');
+      if (!isTicker && (options.failKrakenHistory || options.failKrakenHistoryFor?.includes(pair))) {
+        return new Response(null, { status: 503 });
+      }
       const open = pair === 'ANTx/USD' ? '80' : String(price * 0.99);
       const close = pair === 'ANTx/USD' ? '82' : String(price);
-      const market = parsed.pathname.endsWith('/Ticker')
+      const market = isTicker
         ? { c: [String(price), '1'] }
         : Array.from({ length: 169 }, (_, index) => [
           Date.parse(referenceTime) / 1000 - index * 3600, open, String(price), open, close, close, '1', 1
@@ -411,6 +415,58 @@ test('a Bybit outage still produces a complete chart and portfolio from Kraken s
   assert.ok(chart.data.datasets[0].data.every(Number.isFinite));
   assert.equal(JSON.parse(state.kv.get('market:latest')).assets.length, 7);
   assert.equal(state.logs.filter(([message]) => message === 'Bybit quote unavailable, using Kraken').length, 6);
+});
+
+test('when daily changes are unavailable the report charts changes since the previous edition', async (t) => {
+  const time = '2026-12-03T20:00:00Z';
+  const state = harness(t, time, {
+    failBybit: true, failKrakenHistory: true, marketPortfolio: { bitcoin: 0.01 }
+  });
+  state.kv.set('market:latest', JSON.stringify({ assets: [{ id: 'bitcoin', price: 62500 }] }));
+
+  await state.run(time, [LIVE_BROPRO_CRONS[0]]);
+
+  assert.equal(state.accepted().length, 1);
+  const [post] = state.accepted();
+  assert.equal(post.method, 'sendPhoto');
+  assert.match(post.payload.caption, /^📊 Рынок · неполные данные/);
+  assert.match(post.payload.caption, /24 ч: нет данных\nС прошлого выпуска: -4\.00%/);
+  assert.match(post.payload.caption, /С прошлого выпуска: -\$25\.00\n1 ч: нет данных • 24 ч: нет данных • 7 дн\.: нет данных$/);
+  const chart = JSON.parse(new URL(post.payload.photo).searchParams.get('c'));
+  assert.equal(chart.options.plugins.title.text, 'Изменение цены с прошлого выпуска, %');
+  assert.deepEqual(chart.data.datasets[0].data, [null, -4, null, null, null, null, null]);
+  assert.equal(JSON.parse(state.kv.get('market:latest')).assets.length, 7);
+});
+
+test('when there is no historical or previous edition data the report sends no chart', async (t) => {
+  const time = '2026-12-03T20:00:00Z';
+  const state = harness(t, time, { failBybit: true, failKrakenHistory: true });
+
+  await state.run(time, [LIVE_BROPRO_CRONS[0]]);
+
+  assert.equal(state.publications.length, 1);
+  const [post] = state.accepted();
+  assert.equal(post.method, 'sendMessage');
+  assert.match(post.payload.text, /^📊 Рынок · неполные данные/);
+  assert.match(post.payload.text, /Bitcoin \(BTC\) — \$60,000\.00\n24 ч: нет данных/);
+  assert.equal(JSON.parse(state.kv.get('market:latest')).assets.length, 7);
+  assert.equal(state.kv.has('market:report:2026-12-03:21'), true);
+});
+
+test('partial daily data produces a daily chart with gaps for missing assets', async (t) => {
+  const time = '2026-12-03T20:00:00Z';
+  const state = harness(t, time, { failBybit: true, failKrakenHistoryFor: ['ANTx/USD'] });
+  state.kv.set('market:latest', JSON.stringify({ assets: [{ id: 'antx', price: 80 }] }));
+
+  await state.run(time, [LIVE_BROPRO_CRONS[0]]);
+
+  assert.equal(state.accepted().length, 1);
+  const [post] = state.accepted();
+  assert.equal(post.method, 'sendPhoto');
+  assert.match(post.payload.caption, /^📊 Рынок · неполные данные/);
+  const chart = JSON.parse(new URL(post.payload.photo).searchParams.get('c'));
+  assert.equal(chart.options.plugins.title.text, 'Изменение цены за 24 часа, %');
+  assert.deepEqual(chart.data.datasets[0].data, [1.01, 1.01, 1.01, null, 1.01, 1.01, 1.01]);
 });
 
 test('the scheduler does not post or replace previous market data when only Anthropic is available', async (t) => {
