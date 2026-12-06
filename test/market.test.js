@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  applyDailySnapshotChanges,
   buildMarketChartUrl,
   fetchMarketSnapshot,
   formatMarketReport,
+  getDailySnapshotReference,
   getMarketReportSlot,
   getMarketTestSlot,
   marketReportKey
@@ -151,6 +153,54 @@ test('marketReportKey creates one idempotency key per report slot', () => {
   );
 });
 
+test('a daily snapshot reference must be 24 hours apart within five minutes', () => {
+  const snapshot = { generatedAt: '2026-12-06T20:00:00.000Z' };
+  for (const generatedAt of ['2026-12-05T19:55:00.000Z', '2026-12-05T20:05:00.000Z']) {
+    const previous = { generatedAt };
+    assert.equal(getDailySnapshotReference(snapshot, previous), previous);
+  }
+  for (const generatedAt of [
+    '2026-12-05T19:54:59.999Z',
+    '2026-12-05T20:05:00.001Z',
+    '2026-12-04T20:00:00.000Z',
+    'invalid timestamp'
+  ]) {
+    assert.equal(getDailySnapshotReference(snapshot, { generatedAt }), null);
+  }
+  assert.equal(getDailySnapshotReference({}, { generatedAt: '2026-12-05T20:00:00.000Z' }), null);
+  assert.equal(getDailySnapshotReference(snapshot, null), null);
+});
+
+test('daily snapshot estimates fill only missing values with usable matching prices', () => {
+  const snapshot = {
+    assets: [
+      { id: 'bitcoin', price: 110, change24h: 0 },
+      { id: 'antx', price: 105, change24h: null },
+      { id: 'nvdax', price: 130, change24h: null },
+      { id: 'spcxx', price: 125, change24h: null },
+      { id: 'xaut', price: 0, change24h: null }
+    ]
+  };
+  const previous = {
+    assets: [
+      { id: 'bitcoin', price: 100 },
+      { id: 'antx', price: 100 },
+      { id: 'nvdax', price: 0 },
+      { id: 'xaut', price: 100 }
+    ]
+  };
+
+  const reportSnapshot = applyDailySnapshotChanges(snapshot, previous);
+
+  assert.deepEqual(reportSnapshot.assets, [
+    snapshot.assets[0],
+    { id: 'antx', price: 105, change24h: 5, change24hEstimated: true },
+    ...snapshot.assets.slice(2)
+  ]);
+  assert.equal(snapshot.assets[1].change24h, null);
+  assert.equal(applyDailySnapshotChanges(snapshot, null), snapshot);
+});
+
 test('observations fall back to a period with data and treat tiny changes as flat', () => {
   const text = formatMarketReport({
     assets: [
@@ -243,4 +293,27 @@ test('buildMarketChartUrl creates a public chart without credentials', () => {
   assert.deepEqual(chart.data.labels, ['TON', 'BTC', 'SPCXx']);
   assert.deepEqual(chart.data.datasets[0].data, [2.47, -1.23, null]);
   assert.deepEqual(chart.data.datasets[0].backgroundColor, ['#22c55e', '#ef4444', '#9ca3af']);
+  assert.equal(chart.options.plugins.subtitle, undefined);
+});
+
+test('market reports and charts identify estimates while preserving exact daily labels', () => {
+  const snapshot = {
+    assets: [
+      { id: 'bitcoin', name: 'Bitcoin', symbol: 'BTC', price: 100, change24h: 2 },
+      { id: 'antx', name: 'Anthropic xStock', symbol: 'ANTx', price: 105, change24h: 5, change24hEstimated: true }
+    ]
+  };
+  const portfolioChanges = { change24h: 8, change24hEstimated: true };
+  const legend = '≈24 ч — по снимкам выпусков.';
+  const text = formatMarketReport(snapshot, null, { portfolioChanges });
+  assert.match(text, /Bitcoin \(BTC\) — \$100\.00\n24 ч: \+2\.00%/);
+  assert.match(text, /Anthropic xStock \(ANTx\) — \$105\.00\n≈24 ч: \+5\.00%/);
+  assert.match(text, /• ≈24 ч: \+\$8\.00 •/);
+  assert.equal(text.split(legend).length, 2);
+
+  const chart = JSON.parse(new URL(buildMarketChartUrl(snapshot)).searchParams.get('c'));
+  assert.deepEqual(chart.data.labels, ['BTC', 'ANTx ≈']);
+  assert.deepEqual(chart.data.datasets[0].data, [2, 5]);
+  assert.equal(chart.options.plugins.title.text, 'Изменение цены за 24 часа, %');
+  assert.equal(chart.options.plugins.subtitle.text, legend);
 });
