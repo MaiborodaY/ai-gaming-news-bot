@@ -16,6 +16,8 @@ const MARKET_ASSETS = [
 const BYBIT_KLINE_LIMIT = 169;
 const MARKET_ASSETS_PER_BATCH = 3;
 const HOUR_MS = 60 * 60 * 1000;
+const DAILY_SNAPSHOT_TOLERANCE_MS = 5 * 60 * 1000;
+const DAILY_SNAPSHOT_LEGEND = '≈24 ч — по снимкам выпусков.';
 const REPORT_HOURS = new Set([21]);
 const ZAGREB_TIME_ZONE = 'Europe/Zagreb';
 
@@ -206,6 +208,29 @@ export async function fetchMarketSnapshot(fetchImpl = fetch) {
   };
 }
 
+export function getDailySnapshotReference(snapshot, previousScheduledSnapshot) {
+  const elapsedMs = Date.parse(snapshot?.generatedAt) - Date.parse(previousScheduledSnapshot?.generatedAt);
+  return Math.abs(elapsedMs - 24 * HOUR_MS) <= DAILY_SNAPSHOT_TOLERANCE_MS
+    ? previousScheduledSnapshot : null;
+}
+
+export function applyDailySnapshotChanges(snapshot, reference) {
+  if (!Array.isArray(reference?.assets)) {
+    return snapshot;
+  }
+
+  const assets = snapshot.assets.map((asset) => {
+    if (Number.isFinite(asset.change24h) || !Number.isFinite(asset.price) || asset.price <= 0) {
+      return asset;
+    }
+
+    const previousPrice = reference.assets.find((previous) => previous?.id === asset.id)?.price;
+    const change24h = percentageChange(asset.price, previousPrice);
+    return Number.isFinite(change24h) ? { ...asset, change24h, change24hEstimated: true } : asset;
+  });
+  return { ...snapshot, assets };
+}
+
 function formatUsd(value) {
   const maximumFractionDigits = value >= 10 ? 2 : 3;
   return `$${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits })}`;
@@ -265,10 +290,13 @@ export function buildMarketChartUrl(snapshot, previousSnapshot) {
     return null;
   }
 
+  const hasEstimates = hasDailyChanges && snapshot.assets.some((asset) => asset.change24hEstimated);
   const chart = {
     type: 'bar',
     data: {
-      labels: snapshot.assets.map((asset) => asset.symbol),
+      labels: snapshot.assets.map((asset) =>
+        hasEstimates && asset.change24hEstimated ? `${asset.symbol} ≈` : asset.symbol
+      ),
       datasets: [
         {
           data: values,
@@ -286,7 +314,15 @@ export function buildMarketChartUrl(snapshot, previousSnapshot) {
           text: hasDailyChanges ? 'Изменение цены за 24 часа, %' : 'Изменение цены с прошлого выпуска, %',
           color: '#f9fafb',
           font: { size: 28, weight: 'bold' }
-        }
+        },
+        ...(hasEstimates ? {
+          subtitle: {
+            display: true,
+            text: DAILY_SNAPSHOT_LEGEND,
+            color: '#d1d5db',
+            font: { size: 16 }
+          }
+        } : {})
       },
       scales: {
         x: {
@@ -329,9 +365,10 @@ export function formatMarketReport(snapshot, previousSnapshot, { compact = false
     const sincePrevious = getChangeSincePrevious(asset, previousSnapshot);
     const name = compact ? asset.name.replace(/ xStock$/, '') : asset.name;
     const displayName = asset.symbol === name ? name : `${name} (${asset.symbol})`;
+    const dailyLabel = asset.change24hEstimated ? '≈24 ч' : '24 ч';
     const changes = [
       Number.isFinite(asset.change1h) ? `1 ч: ${formatPercent(asset.change1h)}` : null,
-      `24 ч: ${formatPercent(asset.change24h)}`,
+      `${dailyLabel}: ${formatPercent(asset.change24h)}`,
       Number.isFinite(asset.change7d) ? `7 дн.: ${formatPercent(asset.change7d)}` : null,
       compact ? `с выпуска: ${formatPercent(sincePrevious)}` : null
     ].filter(Boolean);
@@ -344,19 +381,23 @@ export function formatMarketReport(snapshot, previousSnapshot, { compact = false
     ].filter(Boolean).join('\n');
   });
 
+  const portfolioDailyLabel = portfolioChanges?.change24hEstimated ? '≈24 ч' : '24 ч';
   const portfolioBlock = portfolioChanges ? [
     '💼 Изменение портфеля (примерно)',
     `С прошлого выпуска: ${formatSignedUsd(portfolioChanges.sincePrevious)}`,
-    `1 ч: ${formatSignedUsd(portfolioChanges.change1h)} • 24 ч: ${formatSignedUsd(portfolioChanges.change24h)} • 7 дн.: ${formatSignedUsd(portfolioChanges.change7d)}`
+    `1 ч: ${formatSignedUsd(portfolioChanges.change1h)} • ${portfolioDailyLabel}: ${formatSignedUsd(portfolioChanges.change24h)} • 7 дн.: ${formatSignedUsd(portfolioChanges.change7d)}`
   ].join('\n') : '';
 
   const incomplete = snapshot.unavailableAssets?.length
     || snapshot.assets.some((asset) => !Number.isFinite(asset.change24h));
+  const hasEstimates = portfolioChanges?.change24hEstimated
+    || snapshot.assets.some((asset) => asset.change24hEstimated);
   return [
     incomplete ? '📊 Рынок · неполные данные' : '📊 Рынок',
     bitcoinIntro,
     ...assetBlocks,
     ...(snapshot.unavailableAssets?.length ? [`Нет котировок: ${snapshot.unavailableAssets.join(', ')}.`] : []),
-    portfolioBlock
+    portfolioBlock,
+    hasEstimates ? DAILY_SNAPSHOT_LEGEND : ''
   ].filter(Boolean).join('\n\n');
 }

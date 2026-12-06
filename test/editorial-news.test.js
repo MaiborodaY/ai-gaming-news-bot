@@ -160,7 +160,13 @@ function harness(t, referenceTime, options = {}) {
     if (!result.ok) throw new Error(result.reason);
     return result;
   }
-  return { kv, requests, ai, publications, logs, invoke, run, runWorld, accepted };
+  async function runMarketTest() {
+    return worker.fetch(new Request('https://worker.test/telegram/webhook', {
+      method: 'POST',
+      body: JSON.stringify({ message: { text: '/market_test', chat: { id: 123, type: 'private' } } })
+    }), env);
+  }
+  return { kv, requests, ai, publications, logs, invoke, run, runWorld, runMarketTest, accepted };
 }
 
 for (const { date, offset } of [
@@ -455,8 +461,12 @@ test('when there is no historical or previous edition data the report sends no c
 
 test('partial daily data produces a daily chart with gaps for missing assets', async (t) => {
   const time = '2026-12-03T20:00:00Z';
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(time) });
   const state = harness(t, time, { failBybit: true, failKrakenHistoryFor: ['ANTx/USD'] });
-  state.kv.set('market:latest', JSON.stringify({ assets: [{ id: 'antx', price: 80 }] }));
+  state.kv.set('market:latest', JSON.stringify({
+    generatedAt: '2026-12-02T20:00:00Z', assets: [{ id: 'antx', price: 80 }]
+  }));
+  state.kv.set('market:report:2026-12-02:21', JSON.stringify({ publishedAt: '2026-12-02T20:00:10Z' }));
 
   await state.run(time, [LIVE_BROPRO_CRONS[0]]);
 
@@ -467,6 +477,62 @@ test('partial daily data produces a daily chart with gaps for missing assets', a
   const chart = JSON.parse(new URL(post.payload.photo).searchParams.get('c'));
   assert.equal(chart.options.plugins.title.text, 'Изменение цены за 24 часа, %');
   assert.deepEqual(chart.data.datasets[0].data, [1.01, 1.01, 1.01, null, 1.01, 1.01, 1.01]);
+});
+
+test('a scheduled market report estimates missing daily data from the previous scheduled snapshot', async (t) => {
+  const time = '2026-12-06T20:00:00Z';
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(time) });
+  const state = harness(t, time, {
+    failKrakenHistoryFor: ['ANTx/USD'], marketPortfolio: { bitcoin: 1, antx: 2 }
+  });
+  const scheduledSnapshot = {
+    generatedAt: '2026-12-05T20:02:00Z', assets: [{ id: 'bitcoin', price: 95 }, { id: 'antx', price: 80 }]
+  };
+  const laterSnapshot = {
+    generatedAt: '2026-12-06T18:00:00Z', assets: [{ id: 'bitcoin', price: 99 }, { id: 'antx', price: 82 }]
+  };
+  state.kv.set('market:report:2026-12-05:21', JSON.stringify({
+    publishedAt: '2026-12-05T20:02:10Z', snapshot: scheduledSnapshot
+  }));
+  state.kv.set('market:latest', JSON.stringify(laterSnapshot));
+
+  await state.run(time, [LIVE_BROPRO_CRONS[0]]);
+  await state.run(time, [LIVE_BROPRO_CRONS[0]]);
+
+  assert.equal(state.accepted().length, 1);
+  const [post] = state.accepted();
+  assert.equal(post.method, 'sendPhoto');
+  assert.match(post.payload.caption, /24 ч: \+1\.00%/);
+  assert.match(post.payload.caption, /≈24 ч: \+3\.13%/);
+  assert.match(post.payload.caption, /С прошлого выпуска: \+\$2\.00\n1 ч: нет данных • ≈24 ч: \+\$10\.00/);
+  assert.match(post.payload.caption, /по снимкам выпусков/);
+  const chart = JSON.parse(new URL(post.payload.photo).searchParams.get('c'));
+  assert.equal(chart.data.datasets[0].data[1], 1);
+  assert.equal(chart.data.datasets[0].data[3], 3.13);
+  const record = JSON.parse(state.kv.get('market:report:2026-12-06:21'));
+  assert.equal(record.snapshot.generatedAt, new Date(time).toISOString());
+  assert.equal(record.snapshot.assets.find(asset => asset.id === 'antx').change24h, null);
+  assert.deepEqual(record.snapshot, JSON.parse(state.kv.get('market:latest')));
+});
+
+test('a manual market report leaves the scheduled daily baseline alone', async (t) => {
+  const time = '2026-12-06T20:00:00Z';
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(time) });
+  const state = harness(t, time, { failKrakenHistoryFor: ['ANTx/USD'] });
+  const previousReport = JSON.stringify({
+    publishedAt: '2026-12-05T20:00:10Z',
+    snapshot: { generatedAt: '2026-12-05T20:00:00Z', assets: [{ id: 'antx', price: 80 }] }
+  });
+  state.kv.set('market:report:2026-12-05:21', previousReport);
+
+  const response = await state.runMarketTest();
+
+  assert.equal(response.ok, true);
+  const post = state.accepted().find(({ payload }) => payload.chat_id === '@BroProNews');
+  assert.match(post.payload.caption, /24 ч: нет данных/);
+  assert.doesNotMatch(post.payload.caption, /≈24 ч/);
+  assert.equal(state.kv.get('market:report:2026-12-05:21'), previousReport);
+  assert.equal(state.kv.has('market:report:2026-12-06:21'), false);
 });
 
 test('the scheduler does not post or replace previous market data when only Anthropic is available', async (t) => {

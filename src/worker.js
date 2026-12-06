@@ -1,8 +1,10 @@
 import {
   FINANCE_CRON_EXPRESSION,
+  applyDailySnapshotChanges,
   buildMarketChartUrl,
   fetchMarketSnapshot,
   formatMarketReport,
+  getDailySnapshotReference,
   getMarketReportSlot,
   getMarketTestSlot,
   marketReportKey
@@ -148,6 +150,7 @@ const MAX_ARTICLE_HTML_BYTES = 1024 * 1024;
 const ARTICLE_FETCH_TIMEOUT_MS = 8000;
 const GAMING_CRON_EXPRESSION = '0 12-16/2 * * *';
 const MARKET_LATEST_KV_KEY = 'market:latest';
+const MARKET_REPORT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const MARKET_REPORT_TTL_SECONDS = 60 * 60 * 24 * 30;
 const MAX_EDITORIAL_NEWS_CANDIDATES = 12;
 const CROATIA_NEWS_MAX_AGE_HOURS = 18;
@@ -1642,6 +1645,15 @@ async function runScheduledEditorialNewsPost(env, scheduledTime, options) {
   }
 }
 
+async function readMarketRecord(kv, key) {
+  const raw = await kv.get(key);
+  try {
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function runMarketReport(env, scheduledTime, { force = false } = {}) {
   try {
     const slot = force ? getMarketTestSlot(scheduledTime) : getMarketReportSlot(scheduledTime);
@@ -1662,23 +1674,23 @@ async function runMarketReport(env, scheduledTime, { force = false } = {}) {
       return { ok: true, reason: 'already_published' };
     }
 
-    const previousSnapshotRaw = await env.DRAFTS.get(MARKET_LATEST_KV_KEY);
-    let previousSnapshot = null;
-    try {
-      previousSnapshot = previousSnapshotRaw ? JSON.parse(previousSnapshotRaw) : null;
-    } catch {
-      previousSnapshot = null;
-    }
+    const previousSlot = reportKey ? getMarketReportSlot(scheduledTime - MARKET_REPORT_INTERVAL_MS) : null;
+    const [previousSnapshot, previousReport] = await Promise.all([
+      readMarketRecord(env.DRAFTS, MARKET_LATEST_KV_KEY),
+      previousSlot ? readMarketRecord(env.DRAFTS, marketReportKey(previousSlot)) : null
+    ]);
 
     const snapshot = await fetchMarketSnapshot();
     if (snapshot.assets.length < 2 || !snapshot.assets.some((asset) => asset.id === 'bitcoin')) {
       return { ok: false, reason: `Not enough current market quotes. Missing: ${snapshot.unavailableAssets?.join(', ') || 'BTC'}` };
     }
-    const portfolioChanges = calculatePortfolioChanges(snapshot, previousSnapshot, env.MARKET_PORTFOLIO);
-    const report = formatMarketReport(snapshot, previousSnapshot, { portfolioChanges });
-    const chartUrl = buildMarketChartUrl(snapshot, previousSnapshot);
+    const dailyReference = getDailySnapshotReference(snapshot, previousReport?.snapshot);
+    const reportSnapshot = applyDailySnapshotChanges(snapshot, dailyReference);
+    const portfolioChanges = calculatePortfolioChanges(snapshot, previousSnapshot, env.MARKET_PORTFOLIO, dailyReference);
+    const report = formatMarketReport(reportSnapshot, previousSnapshot, { portfolioChanges });
+    const chartUrl = buildMarketChartUrl(reportSnapshot, previousSnapshot);
     const caption = !chartUrl || report.length <= TELEGRAM_PHOTO_CAPTION_LIMIT
-      ? report : formatMarketReport(snapshot, previousSnapshot, { compact: true, portfolioChanges });
+      ? report : formatMarketReport(reportSnapshot, previousSnapshot, { compact: true, portfolioChanges });
     let imageMode = 'text';
     let imageError = null;
 
@@ -1707,7 +1719,7 @@ async function runMarketReport(env, scheduledTime, { force = false } = {}) {
     const kvWrites = [env.DRAFTS.put(MARKET_LATEST_KV_KEY, JSON.stringify(snapshot))];
     if (reportKey) {
       kvWrites.push(
-        env.DRAFTS.put(reportKey, JSON.stringify({ publishedAt: new Date().toISOString() }), {
+        env.DRAFTS.put(reportKey, JSON.stringify({ publishedAt: new Date().toISOString(), snapshot }), {
           expirationTtl: MARKET_REPORT_TTL_SECONDS
         })
       );

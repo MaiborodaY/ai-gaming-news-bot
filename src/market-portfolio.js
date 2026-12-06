@@ -54,7 +54,7 @@ function totalChange(positions, referencePriceFor) {
   return Number.isFinite(change) ? change : null;
 }
 
-export function calculatePortfolioChanges(snapshot, previousSnapshot, holdingsJson) {
+export function calculatePortfolioChanges(snapshot, previousSnapshot, holdingsJson, dailySnapshotReference) {
   const holdings = parseHoldings(holdingsJson);
   if (!holdings) {
     return null;
@@ -68,10 +68,15 @@ export function calculatePortfolioChanges(snapshot, previousSnapshot, holdingsJs
     previousPrice: previousById.get(id)?.price
   }));
 
+  const exactDailyChange = totalChange(positions, ({ asset }) => historicalPrice(asset.price, asset.change24h));
+  const dailyById = exactDailyChange === null && dailySnapshotReference ? assetsById(dailySnapshotReference) : null;
+  const estimatedDailyChange = dailyById ? totalChange(positions, ({ asset }) => dailyById.get(asset.id)?.price) : null;
+
   return {
     sincePrevious: totalChange(positions, ({ previousPrice }) => previousPrice),
     change1h: totalChange(positions, ({ asset }) => historicalPrice(asset.price, asset.change1h)),
-    change24h: totalChange(positions, ({ asset }) => historicalPrice(asset.price, asset.change24h)),
-    change7d: totalChange(positions, ({ asset }) => historicalPrice(asset.price, asset.change7d))
+    change24h: exactDailyChange ?? estimatedDailyChange,
+    change7d: totalChange(positions, ({ asset }) => historicalPrice(asset.price, asset.change7d)),
+    ...(estimatedDailyChange !== null ? { change24hEstimated: true } : {})
   };
 }
