@@ -11,7 +11,7 @@ import {
 } from './market.js';
 import { calculatePortfolioChanges } from './market-portfolio.js';
 import { runSolanaAlerts, SOLANA_CRON_EXPRESSION } from './solana.js';
-import { handleSolCommand, runSolReleaseCheck } from './solana-commands.js';
+import { handleSolCommand, prepareSolWebhook } from './solana-commands.js';
 import {
   CROATIA_NEWS_CRON_EXPRESSION,
   cleanCroatiaFeedText,
@@ -1895,6 +1895,9 @@ export default {
         return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400);
       }
 
+      if (await prepareSolWebhook(request, env, update, callTelegramApi)) {
+        return jsonResponse({ ok: false, error: 'Retry with Telegram webhook secret' }, 503);
+      }
       if (await handleSolCommand(request, env, update, solTelegram)) return jsonResponse({ ok: true });
 
       const callbackData = update?.callback_query?.data;
@@ -2142,8 +2145,7 @@ export default {
 
   async scheduled(event, env, ctx) {
     if (event.cron === SOLANA_CRON_EXPRESSION) {
-      ctx.waitUntil(runSolanaAlerts(env, event.scheduledTime, publishSolAlert.bind(null, env))
-        .finally(() => runSolReleaseCheck(env, event.scheduledTime, solTelegram)));
+      ctx.waitUntil(runSolanaAlerts(env, event.scheduledTime, publishSolAlert.bind(null, env)));
       return;
     }
 

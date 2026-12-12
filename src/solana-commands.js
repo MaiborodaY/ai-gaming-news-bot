@@ -82,14 +82,16 @@ export async function handleSolCommand(request, env, update, { call, reply, publ
   return true;
 }
 
-// Only an operator with write access to this Worker's KV can schedule a release
-// check. It applies to a single cron time, a fixed webhook and a fixed channel.
-export async function runSolReleaseCheck(env, scheduledTime, { call, publish }) {
-  if (!env.DRAFTS || !env.SOLANA_CHANNEL_ID || !env.TELEGRAM_BOT_TOKEN) return;
-  const key = 'solana:release-check:' + Math.floor(scheduledTime / 60000) * 60000;
-  const channel = await env.DRAFTS.get(key);
-  if (!channel || channel !== env.SOLANA_CHANNEL_ID) return;
-  await env.DRAFTS.delete(key);
+// The operator grants a one-time setup via KV. No unsigned update can publish
+// anything: Telegram must redeliver the command with its new secret header.
+export async function prepareSolWebhook(request, env, update, call) {
+  const message = update?.message;
+  const text = typeof message?.text === 'string' ? message.text.trim() : '';
+  if (!env.TELEGRAM_WEBHOOK_URL || !env.DRAFTS || !env.SOLANA_CHANNEL_ID ||
+      message?.chat?.type !== 'private' || !['/start', PREVIEW, TEST].includes(text) ||
+      await trustedTelegram(request, env.TELEGRAM_BOT_TOKEN)) return false;
+  const key = 'solana:configure-webhook';
+  if (await env.DRAFTS.get(key) !== env.SOLANA_CHANNEL_ID) return false;
   const info = await call(env, 'getWebhookInfo', {});
   const current = info?.result;
   if (!info?.ok || !env.TELEGRAM_WEBHOOK_URL || current?.url !== env.TELEGRAM_WEBHOOK_URL ||
@@ -101,6 +103,7 @@ export async function runSolReleaseCheck(env, scheduledTime, { call, publish }) 
     drop_pending_updates: false, secret_token: await solWebhookSecret(env.TELEGRAM_BOT_TOKEN)
   });
   if (!configured?.ok || !configured.result) throw new Error('Telegram webhook setup failed');
+  await env.DRAFTS.delete(key);
   console.info('SOL webhook authentication configured');
-  await sendSample(env, channel, publish);
+  return text !== '/start';
 }

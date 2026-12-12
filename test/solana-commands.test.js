@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/worker.js';
-import { runSolReleaseCheck, solWebhookSecret } from '../src/solana-commands.js';
+import { solWebhookSecret } from '../src/solana-commands.js';
 
 const CHANNEL = '@solanachanges';
 const USER = 123456789;
@@ -146,55 +146,47 @@ test('/sol_test requires explicit publishing rights for an administrator', async
   assert.ok(h.posts().every(c => c.chat_id === USER && c.method === 'sendMessage'));
 });
 
-test('only an operator ticket can run a release check, with the original Telegram webhook', async t => {
-  t.mock.method(console, 'info', () => {});
-  t.mock.method(Date, 'now', () => END + 60_000);
+test('a one-time /start or first command configures the pinned webhook without publishing', async t => {
   const url = 'https://worker.test/telegram/webhook';
-  const slot = END + 60_000;
-  const ticket = 'solana:release-check:' + slot;
-  const data = new Map([[STATE_KEY, JSON.stringify({
-    provider: 'kraken', until: END, history: [{ time: END, close: 117, turnover: 23000 }]
-  })]]);
+  const kv = new Map();
+  const key = 'solana:configure-webhook';
   const env = {
     TELEGRAM_BOT_TOKEN: TOKEN, SOLANA_CHANNEL_ID: CHANNEL, TELEGRAM_WEBHOOK_URL: url,
-    DRAFTS: { get: key => data.get(key), delete: key => data.delete(key) }
+    DRAFTS: { get: key => kv.get(key), delete: key => kv.delete(key) }
   };
   const calls = [];
-  let actualUrl = 'https://other.invalid';
-  const telegram = {
-    async call(env, method, params) {
-      calls.push(method);
-      if (method === 'getWebhookInfo') {
-        return { ok: true, result: { url: actualUrl, max_connections: 20, allowed_updates: ['message', 'callback_query'] } };
-      }
-      assert.equal(method, 'setWebhook');
+  let webhook = 'https://other.invalid';
+  t.mock.method(console, 'info', () => {});
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const method = new URL(input).pathname.split('/').at(-1);
+    calls.push(method);
+    const params = JSON.parse(init.body);
+    if (method === 'getWebhookInfo') {
+      return Response.json({ ok: true, result: { url: webhook, max_connections: 20, allowed_updates: ['message'] } });
+    }
+    if (method === 'setWebhook') {
       assert.deepEqual(params, {
         url, secret_token: await solWebhookSecret(TOKEN), max_connections: 20,
-        allowed_updates: ['message', 'callback_query'], drop_pending_updates: false
+        allowed_updates: ['message'], drop_pending_updates: false
       });
-      return { ok: true, result: true };
-    },
-    async publish(env, channel, post, chart, options) {
-      calls.push('publish');
-      assert.ok(!data.has(ticket));
-      assert.equal(channel, CHANNEL);
-      assert.match(post.text, /^🧪 Тест/);
-      assert.equal(options.disable_notification, true);
-      return { mode: 'text', messageId: 15 };
+    } else {
+      assert.equal(method, 'sendMessage');
+      assert.equal(params.chat_id, USER);
     }
-  };
-  const check = () => runSolReleaseCheck(env, slot + 42000, telegram);
-  await check();
-  data.set(ticket, '@wrong');
-  await check();
+    return Response.json({ ok: true, result: true });
+  });
+  const send = text => worker.fetch(new Request(url, { method: 'POST', body: JSON.stringify({
+    update_id: 33, message: { text, message_id: 9, chat: { id: USER, type: 'private' }, from: { id: USER, is_bot: false } }
+  }) }), env);
+  await send('/sol_test');
   assert.deepEqual(calls, []);
-  data.set(ticket, CHANNEL);
-  await assert.rejects(check(), /Unexpected Telegram webhook/);
-  assert.deepEqual(calls, ['getWebhookInfo']);
-  actualUrl = url;
-  data.set(ticket, CHANNEL);
-  await runSolReleaseCheck(env, slot + 60000, telegram);
-  await check();
-  await check();
-  assert.deepEqual(calls, ['getWebhookInfo', 'getWebhookInfo', 'setWebhook', 'publish']);
+  kv.set(key, CHANNEL);
+  await assert.rejects(send('/sol_test'), /Unexpected Telegram webhook/);
+  webhook = url;
+  assert.equal((await send('/sol_test')).status, 503);
+  assert.equal(kv.has(key), false);
+  assert.deepEqual(calls, ['getWebhookInfo','getWebhookInfo','setWebhook']);
+  kv.set(key, CHANNEL);
+  assert.equal((await send('/start')).status, 200);
+  assert.deepEqual(calls.slice(3), ['getWebhookInfo','setWebhook','sendMessage']);
 });
