@@ -1,4 +1,4 @@
-import { analyzeSolWindow, formatSolAlert } from './solana-alerts.js';
+import { analyzeSolWindow, formatSolAlert, formatSolSample } from './solana-alerts.js';
 import { buildSolChartUrl } from './solana-chart.js';
 import { fetchSolCandles } from './solana-feed.js';
 
@@ -8,6 +8,7 @@ const MINUTE = 60_000;
 const QUARTER = 15 * MINUTE;
 const SLOT = 30 * MINUTE;
 const WEEK = 7 * 24 * 60 * MINUTE;
+const solStateKey = env => 'solana:v1:' + env.SOLANA_CHANNEL_ID;
 
 function coversRange(candles, first, last, interval) {
   const expected = (last - first) / interval + 1;
@@ -57,31 +58,50 @@ async function loadWindow(provider, from, until, previous) {
   return { provider, minutes: [...closes.values()].sort((a, b) => a.time - b.time), history };
 }
 
-async function loadSolWindow(from, until, previous) {
+async function withSolExchange(previous, until, load) {
   // Avoid retrying a blocked exchange on every poll. Try Bybit again every six hours.
   const bucket = time => Math.floor(time / (6 * 60 * MINUTE));
   const preferKraken = previous?.provider === 'kraken' && bucket(previous.until) === bucket(until);
   const [first, second] = preferKraken ? ['kraken', 'bybit'] : ['bybit', 'kraken'];
   try {
-    return await loadWindow(first, from, until, previous);
+    return await load(first);
   } catch (error) {
     console.warn('SOL exchange unavailable', { provider: first, fallback: second, reason: error.message });
-    return loadWindow(second, from, until, previous);
+    return load(second);
   }
+}
+
+// A sample reads the last completed quarter, without advancing alert checkpoints.
+export async function buildSolSample(env, now = Date.now()) {
+  const until = Math.floor((now - MINUTE) / QUARTER) * QUARTER;
+  const previous = env.DRAFTS && env.SOLANA_CHANNEL_ID
+    ? JSON.parse(await env.DRAFTS.get(solStateKey(env)) || 'null') : null;
+  const last = previous?.history?.at(-1);
+  const cached = previous?.until === until && ['bybit', 'kraken'].includes(previous.provider) &&
+    last?.time === until && Number.isFinite(last.close) && last.close > 0;
+  const { provider, history } = cached ? previous : await withSolExchange(previous, until, async provider => {
+    const history = await fetchSolCandles(provider, 15, until, WEEK / QUARTER + 1);
+    if (history.at(-1)?.time !== until) throw new Error(provider + ' stale SOL 15m history');
+    return { provider, history };
+  });
+  return {
+    post: formatSolSample(history, provider), chartUrl: buildSolChartUrl(history, provider), provider, until
+  };
 }
 
 export async function runSolanaAlerts(env, scheduledTime, publish) {
   if (!env.SOLANA_CHANNEL_ID || !env.DRAFTS || !env.TELEGRAM_BOT_TOKEN) {
     throw new Error('Missing SOL channel, Telegram token or KV');
   }
-  const key = 'solana:v1:' + env.SOLANA_CHANNEL_ID;
+  const key = solStateKey(env);
   const until = Math.floor(scheduledTime / QUARTER) * QUARTER;
   const previous = JSON.parse(await env.DRAFTS.get(key) || 'null');
   if (previous?.until >= until) return;
 
   // Recover one missed run. Don't send a backlog of old alerts after a long outage.
   const from = previous?.until === until - 2 * SLOT ? previous.until : until - SLOT;
-  const { provider, minutes, history } = await loadSolWindow(from, until, previous);
+  const { provider, minutes, history } = await withSolExchange(previous, until,
+    provider => loadWindow(provider, from, until, previous));
   if (previous && previous.until !== from) {
     // Unknown time during an outage cannot count towards the quiet period.
     for (const active of Object.values(previous.levels)) {

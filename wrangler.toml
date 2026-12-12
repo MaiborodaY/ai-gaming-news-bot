@@ -9,6 +9,7 @@ directory = "./public"
 CHANNEL_ID = "@BroNewsWorld"
 FINANCE_CHANNEL_ID = "@BroProNews"
 SOLANA_CHANNEL_ID = "@solanachanges"
+TELEGRAM_WEBHOOK_URL = "https://ai-gaming-news-bot.mr-maybik.workers.dev/telegram/webhook"
 
 [[kv_namespaces]]
 binding = "DRAFTS"

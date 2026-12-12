@@ -45,7 +45,7 @@ function measureVolume(candle, quarters) {
   const amounts = [];
   for (let i = 1; i <= 96; i++) {
     const previous = quarters.get(candle.time - i * QUARTER);
-    if (!previous) return null;
+    if (!Number.isFinite(previous?.turnover) || previous.turnover < 0) return null;
     amounts.push(previous.turnover);
   }
   amounts.sort((a, b) => a - b);
@@ -112,11 +112,50 @@ const price = new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 2, maximum
 const amount = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 });
 const percent = value => Math.abs(value) < 0.005 ? '0,00%' : (value > 0 ? '+' : '') + price.format(value) + '%';
 const clock = time => new Date(time).toISOString().slice(11, 16) + ' UTC';
+const solUnit = provider => provider === 'bybit' ? 'USDT' : 'USD';
+
+function quoteLines(quote, unit) {
+  const summary = [['15 мин', quote.quarter], ['1 ч', quote.hour], ['24 ч', quote.day], ['7 дн.', quote.week]]
+    .filter(([, value]) => Number.isFinite(value))
+    .map(([label, value]) => label + ' ' + percent(value));
+  const lines = ['💰 На ' + clock(quote.time) + ' · ' + price.format(quote.close) + ' ' + unit];
+  if (summary.length) lines.push(summary.join(' • '));
+  return lines;
+}
+
+function solPost(lines, provider) {
+  const venue = provider === 'bybit' ? 'Bybit' : 'Kraken';
+  const unit = solUnit(provider);
+  const link = 'Открыть график';
+  lines.push('', venue + ' Spot · SOL/' + unit + ' · ' + link);
+  const text = lines.join('\n');
+  const url = 'https://www.tradingview.com/chart/?symbol=' + venue.toUpperCase() + '%3ASOL' + unit;
+  return { text, entities: [
+    { type: 'bold', offset: 0, length: lines[0].length },
+    { type: 'text_link', offset: text.length - link.length, length: link.length, url }
+  ] };
+}
+
+export function formatSolSample(history, provider) {
+  const unit = solUnit(provider);
+  const quarters = new Map(history.map(candle => [candle.time, candle]));
+  const current = history.at(-1);
+  const delta = period => change(current.close, quarters.get(current.time - period)?.close);
+  const lines = ['🧪 Тест · Solana (SOL)', '', ...quoteLines({
+    ...current, quarter: delta(QUARTER), hour: delta(60 * MINUTE), day: delta(DAY), week: delta(7 * DAY)
+  }, unit)];
+  if (Number.isFinite(current.turnover) && current.turnover >= 0) {
+    lines.push('', '📊 Оборот за 15 мин · ' + amount.format(current.turnover) + ' ' + unit);
+    const volume = measureVolume(current, quarters);
+    if (volume) {
+      lines.push('Обычно за 15 мин · ' + amount.format(volume.median) + ' ' + unit + ' · сейчас ×' + price.format(volume.ratio));
+    }
+  }
+  return solPost(lines, provider);
+}
 
 export function formatSolAlert(alert, provider) {
-  const bybit = provider === 'bybit';
-  const unit = bybit ? 'USDT' : 'USD';
-  const venue = bybit ? 'Bybit' : 'Kraken';
+  const unit = solUnit(provider);
   const { moves, volume } = alert;
   const [main, ...others] = moves;
   const lines = [];
@@ -135,16 +174,6 @@ export function formatSolAlert(alert, provider) {
       amount.format(volume.turnover) + ' ' + unit + ' · обычно ' + amount.format(volume.median) + ' ' + unit,
       clock(volume.time - QUARTER).slice(0, 5) + '–' + clock(volume.time) + ' · цена SOL ' + percent(volume.delta));
   }
-  const summary = [['15 мин', alert.quarter], ['1 ч', alert.hour], ['24 ч', alert.day], ['7 дн.', alert.week]]
-    .filter(([, value]) => Number.isFinite(value))
-    .map(([label, value]) => label + ' ' + percent(value));
-  const link = 'Открыть график';
-  lines.push('', '💰 На ' + clock(alert.time) + ' · ' + price.format(alert.close) + ' ' + unit,
-    summary.join(' • '), '', venue + ' Spot · SOL/' + unit + ' · ' + link);
-  const text = lines.join('\n');
-  const url = 'https://www.tradingview.com/chart/?symbol=' + venue.toUpperCase() + '%3ASOL' + unit;
-  return { text, entities: [
-    { type: 'bold', offset: 0, length: lines[0].length },
-    { type: 'text_link', offset: text.length - link.length, length: link.length, url }
-  ] };
+  lines.push('', ...quoteLines(alert, unit));
+  return solPost(lines, provider);
 }

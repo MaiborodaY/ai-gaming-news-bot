@@ -11,6 +11,7 @@ import {
 } from './market.js';
 import { calculatePortfolioChanges } from './market-portfolio.js';
 import { runSolanaAlerts, SOLANA_CRON_EXPRESSION } from './solana.js';
+import { handleSolCommand, runSolReleaseCheck } from './solana-commands.js';
 import {
   CROATIA_NEWS_CRON_EXPRESSION,
   cleanCroatiaFeedText,
@@ -70,6 +71,8 @@ const ADMIN_HELP_TEXT = `BroNews admin commands:
 /sources - show gaming, AI and world RSS source diagnostics
 /auto_post_test - run one automatic post cycle now
 /market_test - publish one market report to the finance channel
+/sol_preview - посмотреть пост про SOL в личке
+/sol_test - опубликовать тихий тестовый пост в канале SOL
 /croatia_news_test - publish one Croatian news post to the finance channel
 /rijeka_news_test - publish one Rijeka news post to the finance channel
 /ai_test - check OpenAI API connection
@@ -324,6 +327,7 @@ async function sendTelegramPhotoUpload(env, chatId, imageUrl, caption, extraPayl
   formData.append('chat_id', String(chatId));
   formData.append('caption', (caption || '').slice(0, TELEGRAM_PHOTO_CAPTION_LIMIT));
   formData.append('photo', imageResult.blob, getImageFilename(imageUrl, imageResult.contentType));
+  if (extraPayload.disable_notification) formData.append('disable_notification', 'true');
 
   if (extraPayload.caption_entities?.length) {
     formData.append('caption_entities', JSON.stringify(extraPayload.caption_entities));
@@ -1745,12 +1749,12 @@ async function runScheduledMarketReport(env, scheduledTime) {
   }
 }
 
-async function publishSolAlert(env, chatId, { text, entities }, chartUrl) {
+async function publishSolAlert(env, chatId, { text, entities }, chartUrl, options = {}) {
   if (chartUrl && text.length <= TELEGRAM_PHOTO_CAPTION_LIMIT) {
-    const options = { caption_entities: entities };
+    const photoOptions = { ...options, caption_entities: entities };
     for (const send of [sendTelegramPhotoOnly, sendTelegramPhotoUpload]) {
-      const photo = await send(env, chatId, chartUrl, text, options);
-      if (photo.ok && photo.result?.ok) return true;
+      const photo = await send(env, chatId, chartUrl, text, photoOptions);
+      if (photo.ok && photo.result?.ok) return { mode: 'photo', messageId: photo.result.result?.message_id };
       // Only retry a rejected image. A lost Telegram response may hide a successful post.
       if (photo.uncertain) return false;
       const status = photo.status || photo.result?.error_code;
@@ -1760,14 +1764,16 @@ async function publishSolAlert(env, chatId, { text, entities }, chartUrl) {
   }
   let message;
   try {
-    message = await sendTelegramMessage(env, chatId, text, { entities });
+    message = await sendTelegramMessage(env, chatId, text, { ...options, entities });
   } catch (error) {
     if (error.status) throw error;
     return false;
   }
   if (!message?.ok) throw new Error('Telegram rejected SOL alert');
-  return true;
+  return { mode: 'text', messageId: message.result?.message_id };
 }
+
+const solTelegram = { call: callTelegramApi, reply: sendTelegramMessage, publish: publishSolAlert };
 
 async function handlePublishDraft(env, userChatId, callbackQueryId, draftId) {
   if (!env.CHANNEL_ID) {
@@ -1888,6 +1894,8 @@ export default {
       } catch {
         return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400);
       }
+
+      if (await handleSolCommand(request, env, update, solTelegram)) return jsonResponse({ ok: true });
 
       const callbackData = update?.callback_query?.data;
       const callbackQueryId = update?.callback_query?.id;
@@ -2134,7 +2142,8 @@ export default {
 
   async scheduled(event, env, ctx) {
     if (event.cron === SOLANA_CRON_EXPRESSION) {
-      ctx.waitUntil(runSolanaAlerts(env, event.scheduledTime, publishSolAlert.bind(null, env)));
+      ctx.waitUntil(runSolanaAlerts(env, event.scheduledTime, publishSolAlert.bind(null, env))
+        .finally(() => runSolReleaseCheck(env, event.scheduledTime, solTelegram)));
       return;
     }
 
