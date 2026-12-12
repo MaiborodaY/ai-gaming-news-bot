@@ -10,6 +10,7 @@ import {
   marketReportKey
 } from './market.js';
 import { calculatePortfolioChanges } from './market-portfolio.js';
+import { runSolanaAlerts, SOLANA_CRON_EXPRESSION } from './solana.js';
 import {
   CROATIA_NEWS_CRON_EXPRESSION,
   cleanCroatiaFeedText,
@@ -184,7 +185,9 @@ async function callTelegramApi(env, method, payload) {
   });
 
   if (!response.ok) {
-    throw new Error(`Telegram API error: ${response.status}`);
+    const error = new Error(`Telegram API error: ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
 
   return response.json();
@@ -231,6 +234,7 @@ async function sendTelegramPhotoOnly(env, chatId, photoUrl, caption, extraPayloa
       const responseText = await response.text();
       return {
         ok: false,
+        status: response.status,
         error: summarizeTelegramError(response.status, responseText)
       };
     }
@@ -240,7 +244,7 @@ async function sendTelegramPhotoOnly(env, chatId, photoUrl, caption, extraPayloa
       result: await response.json()
     };
   } catch {
-    return { ok: false, error: 'Telegram API error: network or runtime error' };
+    return { ok: false, uncertain: true, error: 'Telegram API error: network or runtime error' };
   }
 }
 
@@ -336,12 +340,12 @@ async function sendTelegramPhotoUpload(env, chatId, imageUrl, caption, extraPayl
 
     if (!response.ok) {
       const responseText = await response.text();
-      return { ok: false, error: summarizeTelegramError(response.status, responseText) };
+      return { ok: false, status: response.status, error: summarizeTelegramError(response.status, responseText) };
     }
 
     return { ok: true, result: await response.json() };
   } catch {
-    return { ok: false, error: 'Telegram upload error: network or runtime error' };
+    return { ok: false, uncertain: true, error: 'Telegram upload error: network or runtime error' };
   }
 }
 
@@ -1741,6 +1745,30 @@ async function runScheduledMarketReport(env, scheduledTime) {
   }
 }
 
+async function publishSolAlert(env, chatId, { text, entities }, chartUrl) {
+  if (chartUrl && text.length <= TELEGRAM_PHOTO_CAPTION_LIMIT) {
+    const options = { caption_entities: entities };
+    for (const send of [sendTelegramPhotoOnly, sendTelegramPhotoUpload]) {
+      const photo = await send(env, chatId, chartUrl, text, options);
+      if (photo.ok && photo.result?.ok) return true;
+      // Only retry a rejected image. A lost Telegram response may hide a successful post.
+      if (photo.uncertain) return false;
+      const status = photo.status || photo.result?.error_code;
+      if (status && status !== 400) throw new Error('Telegram rejected SOL photo: ' + status);
+    }
+    console.warn('SOL chart unavailable, sending text');
+  }
+  let message;
+  try {
+    message = await sendTelegramMessage(env, chatId, text, { entities });
+  } catch (error) {
+    if (error.status) throw error;
+    return false;
+  }
+  if (!message?.ok) throw new Error('Telegram rejected SOL alert');
+  return true;
+}
+
 async function handlePublishDraft(env, userChatId, callbackQueryId, draftId) {
   if (!env.CHANNEL_ID) {
     await answerCallbackQuery(env, callbackQueryId, 'CHANNEL_ID is not configured');
@@ -2105,6 +2133,11 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    if (event.cron === SOLANA_CRON_EXPRESSION) {
+      ctx.waitUntil(runSolanaAlerts(env, event.scheduledTime, publishSolAlert.bind(null, env)));
+      return;
+    }
+
     if (event.cron === GAMING_CRON_EXPRESSION) {
       ctx.waitUntil(runAutoPost(env));
       return;
