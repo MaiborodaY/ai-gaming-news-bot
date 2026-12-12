@@ -40,7 +40,7 @@ test('SOL Kraken uses VWAP times SOL volume and retains the exact week reference
     assert.equal(url.origin + url.pathname, 'https://api.kraken.com/0/public/OHLC');
     assert.equal(url.searchParams.get('pair'), 'SOL/USD');
     assert.equal(url.searchParams.get('interval'), '15');
-    assert.ok(Number(url.searchParams.get('since')) < (END - 673 * step) / 1000);
+    assert.equal(url.searchParams.has('since'), false);
     const rows = Array.from({ length: 675 }, (_, i) =>
       [(END - (674 - i) * step) / 1000, '149', '151', '148', '150', '149.5', '20', 100]);
     return Response.json({ error: [], result: { 'SOL/USD': rows, last: END / 1000 } });

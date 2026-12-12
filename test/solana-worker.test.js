@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import worker from '../src/worker.js';
 import { SOLANA_CRON_EXPRESSION } from '../src/solana.js';
 
-const START = Date.parse('2026-12-10T12:00:00Z');
+const START = Date.parse('2026-12-10T12:15:00Z');
 const MINUTE = 60_000;
 
 function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) {
@@ -12,6 +12,7 @@ function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) 
   const trades = [];
   const posts = [];
   const failures = new Set();
+  let now;
   const env = {
     TELEGRAM_BOT_TOKEN: 'offline', CHANNEL_ID: '@BroNewsWorld', FINANCE_CHANNEL_ID: '@BroProNews',
     SOLANA_CHANNEL_ID: '@solanachanges',
@@ -38,12 +39,15 @@ function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) 
     trades.push(provider + ':' + step);
     if (failures.has(provider)) return new Response(null, { status: 403 });
     const count = bybit ? Number(params.get('limit')) : 720;
-    const first = bybit ? Number(params.get('end')) + 1 - count * step * MINUTE : Number(params.get('since')) * 1000;
+    const last = bybit ? Number(params.get('end')) + 1 : Math.floor(now / (step * MINUTE)) * step * MINUTE + step * MINUTE;
+    const first = last - count * step * MINUTE;
     const list = [];
     for (let i = 0; i < count; i++) {
       const open = first + i * step * MINUTE;
       const m = (open - START) / MINUTE + step;
       if (failures.has(provider + ':gap') && m === -8) continue;
+      if (failures.has(provider + ':stale') && m >= 0) continue;
+      if (failures.has(provider + ':quarter-gap') && step === 15 && m === -435) continue;
       const price = close(m, provider);
       const sum = turnover(m, provider) * step;
       list.push(bybit ? [String(open), price, price, price, price, sum / price, sum]
@@ -55,6 +59,7 @@ function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) 
   async function run(offset = 0) {
     const tasks = [];
     const event = { cron: SOLANA_CRON_EXPRESSION, scheduledTime: START + (offset + 1) * MINUTE };
+    now = event.scheduledTime;
     await worker.scheduled(event, env, { waitUntil(task) { tasks.push(task); } });
     assert.equal(tasks.length, 1);
     await Promise.all(tasks);
@@ -64,7 +69,7 @@ function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) 
 
 test('48 SOL checks need one initial history request plus one request per half hour and no quiet posts', async t => {
   const config = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8');
-  assert.equal(SOLANA_CRON_EXPRESSION, '1,31 * * * *');
+  assert.equal(SOLANA_CRON_EXPRESSION, '16,46 * * * *');
   assert.ok(config.includes('"' + SOLANA_CRON_EXPRESSION + '"'));
   assert.match(config, /SOLANA_CHANNEL_ID = "@solanachanges"/);
   const h = harness(t);
@@ -92,9 +97,9 @@ test('one SOL photo for a price/volume spike and recovery, repeat and older invo
   const post = h.posts[0];
   assert.equal(post.chat_id, '@solanachanges');
   assert.equal(post.method, 'sendPhoto');
-  assert.match(post.caption, /11:45 UTC · 100,00 → 106,00 USDT/);
+  assert.match(post.caption, /12:00 UTC · 100,00 → 106,00 USDT/);
   assert.match(post.caption, /Оборот за 15 мин ×12,00/);
-  assert.match(post.caption, /12:00 UTC · 100,00 USDT/);
+  assert.match(post.caption, /12:15 UTC · 100,00 USDT/);
   assert.equal(new URL(post.photo).hostname, 'quickchart.io');
   assert.equal(new URL(post.caption_entities[1].url).searchParams.get('symbol'), 'BYBIT:SOLUSDT');
 });
@@ -116,8 +121,49 @@ test('a provider switch rebuilds the baseline, without confusing different excha
   assert.equal(h.trades.filter(name => name === 'kraken:15').length, 1);
   h.failures.clear();
   await h.run(90);
+  assert.equal(h.state().provider, 'kraken');
+  await h.run(360);
   assert.equal(h.state().provider, 'bybit');
   assert.equal(h.posts.length, 1);
+});
+
+test('a Bybit 403 and a gap in Kraken minutes recover using real 15m closes and native turnover', async t => {
+  const h = harness(t, {
+    close: m => m === -12 ? 103 : 100,
+    turnover: m => m === 0 ? 12000 : 100
+  });
+  h.failures.add('bybit');
+  h.failures.add('kraken:gap');
+  await h.run();
+  assert.deepEqual(h.trades, ['bybit:1', 'kraken:1', 'kraken:15']);
+  assert.equal(h.state().history.at(-1).turnover, 180000);
+  assert.equal(h.posts.length, 1);
+  assert.match(h.posts[0].caption, /12:03 UTC · 100,00 → 103,00 USD/);
+  assert.match(h.posts[0].caption, /Оборот за 15 мин ×120,00/);
+  assert.doesNotMatch(h.posts[0].caption, /NaN|undefined/);
+  const chart = JSON.parse(new URL(h.posts[0].photo).searchParams.get('c'));
+  assert.equal(chart.data.datasets[1].data.at(-1), 180);
+  await h.run(30);
+  assert.equal(h.trades.at(-1), 'kraken:1');
+  assert.equal(h.trades.filter(name => name === 'bybit:1').length, 1);
+});
+
+test('a missing baseline quarter skips volume without blocking a valid price alert', async t => {
+  const h = harness(t, { close: m => m === -10 ? 103 : 100, turnover: m => m > -15 ? 5000 : 100 });
+  h.failures.add('bybit:quarter-gap');
+  await h.run();
+  assert.equal(h.posts.length, 1);
+  assert.match(h.posts[0].caption, /\+3,00%/);
+  assert.doesNotMatch(h.posts[0].caption, /Оборот|NaN/);
+});
+
+test('stale minute and 15m responses cannot publish an alert or advance the checkpoint', async t => {
+  const h = harness(t, { close: m => m === -10 ? 103 : 100 });
+  h.failures.add('bybit');
+  h.failures.add('kraken:stale');
+  await assert.rejects(h.run(), /missing recent SOL/);
+  assert.equal(h.kv.size, 0);
+  assert.equal(h.posts.length, 0);
 });
 
 test('gaps and failures on both exchanges preserve state, then a short missed spike is recovered', async t => {
@@ -132,7 +178,7 @@ test('gaps and failures on both exchanges preserve state, then a short missed sp
   h.failures.clear();
   await h.run(60);
   assert.equal(h.posts.length, 1);
-  assert.match(h.posts[0].caption, /12:04 UTC/);
+  assert.match(h.posts[0].caption, /12:19 UTC/);
 });
 
 test('a long outage does not repeat an active daily level or send a backlog', async t => {

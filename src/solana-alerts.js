@@ -8,6 +8,7 @@ const PRICE_RULES = [
 ];
 
 function change(price, reference) {
+  if (!Number.isFinite(reference) || reference <= 0) return null;
   // Avoid losing e.g. an exact 2.5% move to floating point arithmetic.
   return Number(((price / reference - 1) * 100).toFixed(8));
 }
@@ -43,7 +44,9 @@ function checkPrice(rule, candle, reference, levels, events) {
 function measureVolume(candle, quarters) {
   const amounts = [];
   for (let i = 1; i <= 96; i++) {
-    amounts.push(quarters.get(candle.time - i * QUARTER).turnover);
+    const previous = quarters.get(candle.time - i * QUARTER);
+    if (!previous) return null;
+    amounts.push(previous.turnover);
   }
   amounts.sort((a, b) => a - b);
   const median = (amounts[47] + amounts[48]) / 2;
@@ -54,8 +57,8 @@ function measureVolume(candle, quarters) {
   return { ...candle, ratio, delta, median, level };
 }
 
-// Inputs have consecutive minutes back to one hour before "from" and at least
-// 96 consecutive 15-minute candles before the first volume comparison.
+// Compare exact close times only. Sparse minute data may still contain useful
+// price moves, even when a missing quarter prevents a volume comparison.
 export function analyzeSolWindow(minutes, history, from, previousLevels = {}) {
   const levels = structuredClone(previousLevels);
   const events = new Map();
@@ -63,15 +66,21 @@ export function analyzeSolWindow(minutes, history, from, previousLevels = {}) {
   const prices = new Map(minutes.map(candle => [candle.time, candle.close]));
   let volumeAlert = null;
   let volume = null;
+  let lastTime = from;
   for (const candle of minutes) {
     if (candle.time <= from) continue;
     for (const rule of PRICE_RULES) {
       const base = candle.time - rule.minutes * MINUTE;
       if (rule.minutes === 1440 && candle.time % QUARTER) continue;
-      const reference = rule.minutes === 1440 ? quarters.get(base).close : prices.get(base);
+      const reference = rule.minutes === 1440 ? quarters.get(base)?.close : prices.get(base);
+      if ((!reference || (rule.minutes !== 1440 && candle.time - lastTime > MINUTE)) && levels[rule.minutes]) {
+        delete levels[rule.minutes].quietSince;
+      }
+      if (!reference) continue;
       checkPrice(rule, candle, reference, levels, events);
     }
-    if (candle.time % QUARTER) continue;
+    lastTime = candle.time;
+    if (candle.time % QUARTER || !quarters.has(candle.time)) continue;
     volume = measureVolume(quarters.get(candle.time), quarters);
     if (!volume) continue;
     if (volume.ratio < 2) delete levels.volume;
@@ -93,7 +102,7 @@ export function analyzeSolWindow(minutes, history, from, previousLevels = {}) {
       moves, volume: volumeAlert || volume, time, close,
       quarter: change(close, prices.get(time - QUARTER)),
       hour: change(close, prices.get(time - 60 * MINUTE)),
-      day: change(close, quarters.get(time - DAY).close),
+      day: change(close, quarters.get(time - DAY)?.close),
       week: week ? change(close, week.close) : null
     }
   };
@@ -126,9 +135,9 @@ export function formatSolAlert(alert, provider) {
       amount.format(volume.turnover) + ' ' + unit + ' · обычно ' + amount.format(volume.median) + ' ' + unit,
       clock(volume.time - QUARTER).slice(0, 5) + '–' + clock(volume.time) + ' · цена SOL ' + percent(volume.delta));
   }
-  const summary = ['15 мин ' + percent(alert.quarter), '1 ч ' + percent(alert.hour),
-    '24 ч ' + percent(alert.day)];
-  if (alert.week !== null) summary.push('7 дн. ' + percent(alert.week));
+  const summary = [['15 мин', alert.quarter], ['1 ч', alert.hour], ['24 ч', alert.day], ['7 дн.', alert.week]]
+    .filter(([, value]) => Number.isFinite(value))
+    .map(([label, value]) => label + ' ' + percent(value));
   const link = 'Открыть график';
   lines.push('', '💰 На ' + clock(alert.time) + ' · ' + price.format(alert.close) + ' ' + unit,
     summary.join(' • '), '', venue + ' Spot · SOL/' + unit + ' · ' + link);

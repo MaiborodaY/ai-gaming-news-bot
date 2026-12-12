@@ -1,32 +1,21 @@
 const MINUTE = 60_000;
-const BIN_MINUTES = 15;
+const QUARTER = 15 * MINUTE;
 const BIN_COUNT = 12;
 
-export function buildSolChartUrl(minutes, provider) {
-  const end = minutes.at(-1)?.time;
+export function buildSolChartUrl(history, provider) {
+  const end = history.at(-1)?.time;
   if (!Number.isFinite(end) || !['bybit', 'kraken'].includes(provider)) return null;
 
-  const candles = new Map(minutes.map((candle) => [candle.time, candle]));
+  const candles = new Map(history.slice(-BIN_COUNT).map((candle) => [candle.time, candle]));
   const labels = [];
   const prices = [];
   const volumes = [];
   for (let bin = BIN_COUNT - 1; bin >= 0; bin--) {
-    const time = end - bin * BIN_MINUTES * MINUTE;
+    const time = end - bin * QUARTER;
     labels.push(new Date(time).toISOString().slice(11, 16));
-    const close = candles.get(time)?.close;
+    const { close, turnover } = candles.get(time) || {};
     prices.push(Number.isFinite(close) && close > 0 ? Number(close.toFixed(2)) : null);
-
-    // Missing minutes invalidate the sum, but an observed closing price is still valid.
-    let total = 0;
-    for (let i = 0; i < BIN_MINUTES; i++) {
-      const turnover = candles.get(time - i * MINUTE)?.turnover;
-      if (!Number.isFinite(turnover) || turnover < 0) {
-        total = null;
-        break;
-      }
-      total += turnover;
-    }
-    volumes.push(total === null ? null : Number((total / 1000).toFixed(1)));
+    volumes.push(Number.isFinite(turnover) && turnover >= 0 ? Number((turnover / 1000).toFixed(1)) : null);
   }
   if (volumes.filter(Number.isFinite).length < BIN_COUNT / 2 || prices.filter(Number.isFinite).length < 2) {
     return null;

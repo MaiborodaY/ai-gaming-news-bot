@@ -29,10 +29,11 @@ export async function fetchSolCandles(provider, interval, until, limit, fetchImp
   const end = Math.floor(until / step) * step;
   const start = end - limit * step;
   const url = new URL(bybit ? 'https://api.bybit.com/v5/market/kline' : 'https://api.kraken.com/0/public/OHLC');
-  // Kraken may exclude the candle at 'since' and always includes the running candle.
+  // Kraken's unfiltered window (up to 720 rows) covers even the weekly baseline.
+  // Limit it by timestamp below and exclude the running candle.
   url.search = new URLSearchParams(bybit
     ? { category: 'spot', symbol: 'SOLUSDT', interval, end: end - 1, limit }
-    : { pair: 'SOL/USD', assetVersion: '1', interval, since: (start - step) / 1000 }
+    : { pair: 'SOL/USD', assetVersion: '1', interval }
   ).toString();
 
   const response = await fetchImpl(url.toString(), {
