@@ -17,7 +17,8 @@ async function harness(t, member = { status: 'creator' }) {
   const history = Array.from({ length: 673 }, (_, i) => ({
     time: END - (672 - i) * 15 * 60_000, close: 100 + i / 100, turnover: 20_000
   }));
-  const snapshot = JSON.stringify({ provider: 'bybit', until: END, history, levels: { volume: 5 } });
+  const comparison = { sol: 0.91, btc: { day: 0.5, correlation: 0.87 }, eth: { day: 0.22, correlation: 0.93 } };
+  const snapshot = JSON.stringify({ provider: 'bybit', until: END, history, comparison, levels: { volume: 5 } });
   const kv = new Map([[STATE_KEY, snapshot]]);
   const reads = [];
   const writes = [];
@@ -75,6 +76,8 @@ function assertSample(photo, destination) {
   assert.equal(photo.chat_id, destination);
   assert.match(photo.caption, /^🧪 Тест · Solana \(SOL\)/);
   assert.match(photo.caption, /12:15 UTC · 106,72 USDT/);
+  assert.match(photo.caption, /SOL и BTC 0,87 • SOL и ETH 0,93/);
+  assert.match(photo.caption, /SOL опережает BTC на 0,41 п\. п\./);
   assert.equal(new URL(photo.photo).hostname, 'quickchart.io');
   assert.equal(new URL(photo.caption_entities[1].url).searchParams.get('symbol'), 'BYBIT:SOLUSDT');
 }

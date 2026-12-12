@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchSolCandles } from '../src/solana-feed.js';
+import { fetchReferenceCandles, fetchSolCandles } from '../src/solana-feed.js';
 
 const END = Date.parse('2026-12-01T12:00:00Z');
 const MINUTE = 60_000;
@@ -70,4 +70,57 @@ test('SOL feed rejects exchange errors, wrong pairs, malformed and unfinished da
     await assert.rejects(fetchSolCandles(provider, 1, END, 1, async () => Response.json(payload)), /SOL/);
   }
   await assert.rejects(fetchSolCandles('bybit', 1, END, 1, async () => new Response(null, { status: 403 })), /HTTP 403/);
+});
+
+test('Bybit BTC and ETH close prices cover exactly a week including both endpoints', async () => {
+  for (const symbol of ['BTC', 'ETH']) {
+    const candles = await fetchReferenceCandles('bybit', symbol, END + 14 * MINUTE, async input => {
+      const url = new URL(input);
+      assert.equal(url.origin + url.pathname, 'https://api.bybit.com/v5/market/kline');
+      assert.deepEqual(Object.fromEntries(url.searchParams), {
+        category: 'spot', symbol: symbol + 'USDT', interval: '15', end: String(END - 1), limit: '673'
+      });
+      const list = Array.from({ length: 675 }, (_, i) => bybitRow(i * 15, String(1000 - i), null, null));
+      return Response.json({ retCode: 0, result: { category: 'spot', symbol: symbol + 'USDT', list } });
+    });
+    assert.equal(candles.length, 673);
+    assert.deepEqual(candles[0], { time: END - 7 * 24 * 60 * MINUTE, close: 327 });
+    assert.deepEqual(candles.at(-1), { time: END, close: 999 });
+  }
+});
+
+test('Kraken BTC and ETH use known USD aliases and ignore other markets, invalid prices and running candles', async () => {
+  const row = (minutesAgo, close) => [(END - minutesAgo * MINUTE) / 1000, 100, 100, 100, close];
+  for (const [symbol, aliases] of [
+    ['BTC', ['BTC/USD', 'BTCUSD', 'XBT/USD', 'XBTUSD', 'XXBTZUSD', 'XXBT/ZUSD']],
+    ['ETH', ['ETH/USD', 'ETHUSD', 'XETHZUSD', 'XETH/ZUSD']]
+  ]) {
+    for (const alias of aliases) {
+      const candles = await fetchReferenceCandles('kraken', symbol, END, async input => {
+        const url = new URL(input);
+        assert.equal(url.origin + url.pathname, 'https://api.kraken.com/0/public/OHLC');
+        assert.deepEqual(Object.fromEntries(url.searchParams), {
+          pair: symbol + '/USD', assetVersion: '1', interval: '15'
+        });
+        return Response.json({ error: [], result: {
+          SOLUSD: [row(15, 123)], last: END / 1000,
+          [alias]: [row(60, '96'), row(45, 'NaN'), row(30, 0), row(15, '99'), row(0, 105)]
+        } });
+      });
+      assert.deepEqual(candles, [{ time: END - 45 * MINUTE, close: 96 }, { time: END, close: 99 }]);
+    }
+  }
+});
+
+test('reference candles reject unsupported assets, wrong markets and exchange errors', async () => {
+  await assert.rejects(fetchReferenceCandles('kraken', 'SOL', END, () => assert.fail()), /Invalid reference/);
+  const rows = [[(END - 15 * MINUTE) / 1000, 1, 1, 1, 1]];
+  await assert.rejects(fetchReferenceCandles('kraken', 'BTC', END, async () =>
+    Response.json({ error: [], result: { XETHZUSD: rows, XBTUSDT: rows, 'BTC/EUR': rows } })), /BTC/);
+  await assert.rejects(fetchReferenceCandles('bybit', 'ETH', END, async () =>
+    Response.json({ retCode: 0, result: { symbol: 'BTCUSDT', list: [bybitRow(15)] } })), /ETH/);
+  await assert.rejects(fetchReferenceCandles('bybit', 'BTC', END, async () =>
+    Response.json({ retCode: 0, result: { category: 'linear', symbol: 'BTCUSDT', list: [bybitRow(15)] } })), /BTC/);
+  await assert.rejects(fetchReferenceCandles('kraken', 'ETH', END, async () =>
+    Response.json({ error: ['EService:Unavailable'], result: { ETHUSD: rows } })), /ETH/);
 });

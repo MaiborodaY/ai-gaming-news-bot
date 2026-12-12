@@ -1,6 +1,7 @@
 import { analyzeSolWindow, formatSolAlert, formatSolSample } from './solana-alerts.js';
 import { buildSolChartUrl } from './solana-chart.js';
 import { fetchSolCandles } from './solana-feed.js';
+import { compareSolMarket } from './solana-comparison.js';
 
 // Give the exchanges one minute to finalize the :15 and :45 candles.
 export const SOLANA_CRON_EXPRESSION = '16,46 * * * *';
@@ -84,8 +85,10 @@ export async function buildSolSample(env, now = Date.now()) {
     if (history.at(-1)?.time !== until) throw new Error(provider + ' stale SOL 15m history');
     return { provider, history };
   });
+  const comparison = cached && previous.comparison?.btc && previous.comparison?.eth
+    ? previous.comparison : (await compareSolMarket(provider, history)).comparison;
   return {
-    post: formatSolSample(history, provider), chartUrl: buildSolChartUrl(history, provider), provider, until
+    post: formatSolSample(history, provider, comparison), chartUrl: buildSolChartUrl(history, provider), provider, until
   };
 }
 
@@ -108,13 +111,16 @@ export async function runSolanaAlerts(env, scheduledTime, publish) {
       if (active.quietSince) delete active.quietSince;
     }
   }
-  const { alert, levels } = analyzeSolWindow(minutes, history, from, previous?.levels);
+  const { alert, quote, levels } = analyzeSolWindow(minutes, history, from, previous?.levels);
+  const market = await compareSolMarket(provider, history, { from, levels, hasAlert: Boolean(alert) });
+  const shouldPublish = Boolean(alert || market.divergence);
   let confirmed = true;
-  if (alert) {
-    const post = formatSolAlert(alert, provider);
+  if (shouldPublish) {
+    const post = formatSolAlert(quote, provider, market);
     confirmed = await publish(env.SOLANA_CHANNEL_ID, post, buildSolChartUrl(history, provider));
   }
-  await env.DRAFTS.put(key, JSON.stringify({ until, provider, levels, history }), { expirationTtl: 86400 });
+  const snapshot = { until, provider, levels, history, comparison: market.comparison };
+  await env.DRAFTS.put(key, JSON.stringify(snapshot), { expirationTtl: 86400 });
   if (!confirmed) throw new Error('Unknown SOL delivery status, suppressing duplicate');
-  console.info('SOL check completed', { until, provider, published: Boolean(alert) });
+  console.info('SOL check completed', { until, provider, published: shouldPublish, divergence: Boolean(market.divergence) });
 }

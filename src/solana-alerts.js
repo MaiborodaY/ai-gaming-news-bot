@@ -91,21 +91,17 @@ export function analyzeSolWindow(minutes, history, from, previousLevels = {}) {
       volumeAlert = volume;
     }
   }
-  if (!events.size && !volumeAlert) return { levels, alert: null };
-
   const { time, close } = minutes.at(-1);
   const week = quarters.get(time - 7 * DAY);
   const moves = [...events.values()].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
-  return {
-    levels,
-    alert: {
-      moves, volume: volumeAlert || volume, time, close,
-      quarter: change(close, prices.get(time - QUARTER)),
-      hour: change(close, prices.get(time - 60 * MINUTE)),
-      day: change(close, quarters.get(time - DAY)?.close),
-      week: week ? change(close, week.close) : null
-    }
+  const quote = {
+    moves, volume: volumeAlert || volume, time, close,
+    quarter: change(close, prices.get(time - QUARTER)),
+    hour: change(close, prices.get(time - 60 * MINUTE)),
+    day: change(close, quarters.get(time - DAY)?.close),
+    week: week ? change(close, week.close) : null
   };
+  return { levels, quote, alert: events.size || volumeAlert ? quote : null };
 }
 
 const price = new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -123,11 +119,33 @@ function quoteLines(quote, unit) {
   return lines;
 }
 
-function solPost(lines, provider) {
+function comparisonLines(comparison) {
+  if (!comparison) return [];
+  const { sol, btc, eth } = comparison;
+  const pairs = [['BTC', btc], ['ETH', eth]];
+  const daily = pairs.filter(([, data]) => Number.isFinite(data?.day));
+  const lines = [];
+  if (Number.isFinite(sol) && daily.length) {
+    lines.push('', '📈 Сравнение за 24 ч', ['SOL ' + percent(sol),
+      ...daily.map(([symbol, data]) => symbol + ' ' + percent(data.day))].join(' • '));
+    const [benchmark, data] = daily[0];
+    const lead = sol - data.day;
+    if (Math.abs(lead) >= 0.005) {
+      const verb = lead > 0 ? ' опережает ' : ' отстаёт от ';
+      lines.push('SOL' + verb + benchmark + ' на ' + price.format(Math.abs(lead)) + ' п. п.');
+    }
+  }
+  const correlations = pairs.filter(([, data]) => Number.isFinite(data?.correlation))
+    .map(([symbol, data]) => 'SOL и ' + symbol + ' ' + price.format(Math.abs(data.correlation) < 0.005 ? 0 : data.correlation));
+  if (correlations.length) lines.push('', '🔗 Корреляция за 7 дней', correlations.join(' • '));
+  return lines;
+}
+
+function solPost(lines, provider, comparison) {
   const venue = provider === 'bybit' ? 'Bybit' : 'Kraken';
   const unit = solUnit(provider);
   const link = 'Открыть график';
-  lines.push('', venue + ' Spot · SOL/' + unit + ' · ' + link);
+  lines.push(...comparisonLines(comparison), '', venue + ' Spot · SOL/' + unit + ' · ' + link);
   const text = lines.join('\n');
   const url = 'https://www.tradingview.com/chart/?symbol=' + venue.toUpperCase() + '%3ASOL' + unit;
   return { text, entities: [
@@ -136,7 +154,7 @@ function solPost(lines, provider) {
   ] };
 }
 
-export function formatSolSample(history, provider) {
+export function formatSolSample(history, provider, comparison) {
   const unit = solUnit(provider);
   const quarters = new Map(history.map(candle => [candle.time, candle]));
   const current = history.at(-1);
@@ -151,15 +169,24 @@ export function formatSolSample(history, provider) {
       lines.push('Обычно за 15 мин · ' + amount.format(volume.median) + ' ' + unit + ' · сейчас ×' + price.format(volume.ratio));
     }
   }
-  return solPost(lines, provider);
+  return solPost(lines, provider, comparison);
 }
 
-export function formatSolAlert(alert, provider) {
+export function formatSolAlert(alert, provider, { comparison, divergence } = {}) {
   const unit = solUnit(provider);
   const { moves, volume } = alert;
-  const [main, ...others] = moves;
+  const sameHour = divergence && moves.find(m => m.rule.minutes === 60 && m.time === divergence.time);
+  const [main, ...others] = moves.filter(move => move !== sameHour);
   const lines = [];
+  if (divergence) {
+    const { time, sol, bitcoin, ether } = divergence;
+    lines.push(sol > 0 ? '⚡ Solana выросла на фоне падения BTC и ETH' : '⚡ Solana упала на фоне роста BTC и ETH',
+      'За час к ' + clock(time),
+      'SOL ' + percent(sol) + ' • BTC ' + percent(bitcoin) + ' • ETH ' + percent(ether));
+    if (sameHour) lines.push('SOL ' + price.format(sameHour.reference) + ' → ' + price.format(sameHour.close) + ' ' + unit);
+  }
   if (main) {
+    if (divergence) lines.push('');
     const icon = main.delta >= 5 ? '🚀' : main.delta <= -5 ? '🔻' : main.delta > 0 ? '🟢' : '🔴';
     lines.push(icon + ' SOL ' + percent(main.delta) + ' ' + main.rule.label,
       clock(main.time) + ' · ' + price.format(main.reference) + ' → ' + price.format(main.close) + ' ' + unit);
@@ -169,11 +196,11 @@ export function formatSolAlert(alert, provider) {
   }
   if (volume) {
     const icon = volume.level >= 10 ? '🚨' : volume.level ? '🔥' : '📊';
-    if (main) lines.push('');
-    lines.push(icon + (main ? ' ' : ' SOL · ') + 'Оборот за 15 мин ×' + price.format(volume.ratio),
+    if (main || divergence) lines.push('');
+    lines.push(icon + (main || divergence ? ' ' : ' SOL · ') + 'Оборот за 15 мин ×' + price.format(volume.ratio),
       amount.format(volume.turnover) + ' ' + unit + ' · обычно ' + amount.format(volume.median) + ' ' + unit,
       clock(volume.time - QUARTER).slice(0, 5) + '–' + clock(volume.time) + ' · цена SOL ' + percent(volume.delta));
   }
   lines.push('', ...quoteLines(alert, unit));
-  return solPost(lines, provider);
+  return solPost(lines, provider, comparison);
 }

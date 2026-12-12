@@ -28,7 +28,8 @@ function history(end = END) {
 
 test('a current SOL checkpoint gives a read-only sample with exact changes, chart and link', async t => {
   t.mock.method(globalThis, 'fetch', async () => assert.fail('Unexpected network request'));
-  const env = environment({ provider: 'kraken', until: END, history: history(), levels: { volume: 5 } });
+  const comparison = { sol: 25, btc: { day: 30, correlation: 0.815 }, eth: { day: -1, correlation: -0.1 } };
+  const env = environment({ provider: 'kraken', until: END, history: history(), comparison, levels: { volume: 5 } });
   const result = await buildSolSample(env, END + QUARTER + MINUTE - 1);
   assert.equal(result.until, END);
   assert.equal(result.provider, 'kraken');
@@ -38,6 +39,9 @@ test('a current SOL checkpoint gives a read-only sample with exact changes, char
   assert.match(text, /15 мин \+20,00% • 1 ч -4,00% • 24 ч \+25,00% • 7 дн\. \+50,00%/);
   assert.match(text, /Оборот за 15 мин · 150 USD/);
   assert.match(text, /100 USD · сейчас ×1,50/);
+  assert.match(text, /SOL отстаёт от BTC на 5,00 п\. п\./);
+  assert.match(text, /SOL и BTC 0,82 • SOL и ETH -0,10/);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
   assert.doesNotMatch(text, /🚀|🔥|🔴|🟢/);
   const [bold, link] = entities;
   assert.equal(text.slice(bold.offset, bold.offset + bold.length), '🧪 Тест · Solana (SOL)');
@@ -54,17 +58,18 @@ test('at the end of the finalization delay, refresh only 15m candles and fall ba
   t.mock.method(console, 'warn', () => {});
   t.mock.method(globalThis, 'fetch', async input => {
     const url = new URL(input);
-    calls.push([url.hostname, url.searchParams.get('interval')]);
+    calls.push([url.hostname, url.searchParams.get('interval'), url.searchParams.get('pair')]);
     if (url.hostname === 'api.bybit.com') {
       return Response.json({ retCode: 0, result: { list: [[END - 2 * QUARTER, 1, 1, 1, 1, 1, 1]] } });
     }
     const rows = history().slice(-12).map(({ time, close }) =>
       [(time - QUARTER) / 1000, close, close, close, close, 100, 11, 5]);
     rows.push([END / 1000, 999, 999, 999, 999, 999, 1, 1]);
-    return Response.json({ error: [], result: { SOLUSD: rows } });
+    return Response.json({ error: [], result: { [url.searchParams.get('pair')]: rows } });
   });
   const result = await buildSolSample(env, END + MINUTE);
-  assert.deepEqual(calls, [['api.bybit.com', '15'], ['api.kraken.com', '15']]);
+  assert.deepEqual(calls, [['api.bybit.com', '15', null], ['api.kraken.com', '15', 'SOL/USD'],
+    ['api.kraken.com', '15', 'BTC/USD'], ['api.kraken.com', '15', 'ETH/USD']]);
   assert.equal(result.provider, 'kraken');
   assert.equal(result.until, END);
   assert.match(result.post.text, /120,00 USD/);
@@ -83,6 +88,22 @@ test('a sparse SOL snapshot reports only observed figures and never invents a ch
   assert.equal(result.chartUrl, null);
   assert.match(result.post.text, /Bybit Spot · SOL\/USDT/);
   assert.doesNotMatch(result.post.text, /%|×|undefined|NaN/);
+});
+
+test('a preview with a pre-upgrade snapshot fetches both comparisons, without changing SOL state', async t => {
+  const env = environment({ provider: 'kraken', until: END, history: history() });
+  const pairs = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    const pair = new URL(input).searchParams.get('pair');
+    pairs.push(pair);
+    const rows = history().map(({ time, close }) => [(time - QUARTER) / 1000, 0, 0, 0, close * 3]);
+    return Response.json({ error: [], result: { [pair]: rows } });
+  });
+  const { post } = await buildSolSample(env, END + MINUTE);
+  assert.deepEqual(pairs, ['BTC/USD', 'ETH/USD']);
+  assert.match(post.text, /SOL \+25,00% • BTC \+25,00% • ETH \+25,00%/);
+  assert.match(post.text, /SOL и BTC 1,00 • SOL и ETH 1,00/);
+  assert.doesNotMatch(post.text, /опережает|отстаёт/);
 });
 
 test('a SOL sample never presents old prices as fresh if both providers fail', async t => {

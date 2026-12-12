@@ -7,9 +7,10 @@ import { SOLANA_CRON_EXPRESSION } from '../src/solana.js';
 const START = Date.parse('2026-12-10T12:15:00Z');
 const MINUTE = 60_000;
 
-function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) {
+function harness(t, { close = () => 100, turnover = () => 100, reference = () => 100, telegram } = {}) {
   const kv = new Map();
   const trades = [];
+  const references = [];
   const posts = [];
   const failures = new Set();
   let now;
@@ -36,8 +37,11 @@ function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) 
     if (!bybit) assert.equal(url.hostname, 'api.kraken.com');
     const params = url.searchParams;
     const step = Number(params.get('interval'));
-    trades.push(provider + ':' + step);
-    if (failures.has(provider)) return new Response(null, { status: 403 });
+    const pair = params.get(bybit ? 'symbol' : 'pair');
+    const symbol = pair.slice(0, 3);
+    if (symbol === 'SOL') trades.push(provider + ':' + step);
+    else references.push(provider + ':' + pair);
+    if (failures.has(provider) || failures.has(symbol)) return new Response(null, { status: 403 });
     const count = bybit ? Number(params.get('limit')) : 720;
     const last = bybit ? Number(params.get('end')) + 1 : Math.floor(now / (step * MINUTE)) * step * MINUTE + step * MINUTE;
     const first = last - count * step * MINUTE;
@@ -48,13 +52,13 @@ function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) 
       if (failures.has(provider + ':gap') && m === -8) continue;
       if (failures.has(provider + ':stale') && m >= 0) continue;
       if (failures.has(provider + ':quarter-gap') && step === 15 && m === -435) continue;
-      const price = close(m, provider);
+      const price = symbol === 'SOL' ? close(m, provider) : reference(m, symbol);
       const sum = turnover(m, provider) * step;
       list.push(bybit ? [String(open), price, price, price, price, sum / price, sum]
         : [open / 1000, price, price, price, price, price, sum / price, 1]);
     }
-    return Response.json(bybit ? { retCode: 0, result: { list: list.reverse() } }
-      : { error: [], result: { SOLUSD: list } });
+    return Response.json(bybit ? { retCode: 0, result: { symbol: pair, list: list.reverse() } }
+      : { error: [], result: { [pair]: list } });
   });
   async function run(offset = 0) {
     const tasks = [];
@@ -64,7 +68,7 @@ function harness(t, { close = () => 100, turnover = () => 100, telegram } = {}) 
     assert.equal(tasks.length, 1);
     await Promise.all(tasks);
   }
-  return { env, run, kv, trades, posts, failures, state: () => JSON.parse(kv.values().next().value) };
+  return { env, run, kv, trades, references, posts, failures, state: () => JSON.parse(kv.values().next().value) };
 }
 
 test('48 SOL checks need one initial history request plus one request per half hour and no quiet posts', async t => {
@@ -75,6 +79,7 @@ test('48 SOL checks need one initial history request plus one request per half h
   const h = harness(t);
   for (let i = 0; i < 48; i++) await h.run(i * 30);
   assert.equal(h.trades.length, 49);
+  assert.deepEqual(h.references, []);
   assert.equal(h.trades.filter(name => name === 'bybit:15').length, 1);
   assert.equal(h.posts.length, 0);
   assert.deepEqual([...h.kv.keys()], ['solana:v1:@solanachanges']);
@@ -93,6 +98,7 @@ test('one SOL photo for a price/volume spike and recovery, repeat and older invo
   await h.run();
   await h.run(-30);
   assert.equal(h.trades.length, 2);
+  assert.deepEqual(h.references, ['bybit:BTCUSDT', 'bybit:ETHUSDT']);
   assert.equal(h.posts.length, 1);
   const post = h.posts[0];
   assert.equal(post.chat_id, '@solanachanges');
@@ -118,6 +124,7 @@ test('a provider switch rebuilds the baseline, without confusing different excha
   assert.equal(h.posts.length, 1);
   assert.match(h.posts[0].caption, /SOL · Оборот за 15 мин ×5,00/);
   assert.match(h.posts[0].caption, /Kraken Spot/);
+  assert.deepEqual(h.references, ['kraken:BTC/USD', 'kraken:ETH/USD']);
   assert.equal(h.trades.filter(name => name === 'kraken:15').length, 1);
   h.failures.clear();
   await h.run(90);
@@ -224,4 +231,78 @@ test('no SOL channel is a configuration error and never routes an alert to exist
   delete h.env.SOLANA_CHANNEL_ID;
   await assert.rejects(h.run(), /Missing SOL/);
   assert.equal(h.posts.length + h.trades.length + h.kv.size, 0);
+});
+
+for (const sign of [1, -1]) {
+  test('an independent divergence fires once at ±2%, then rearms after two quiet quarters: ' + sign, async t => {
+    // Two gradual moves, neither large enough for a normal 5m, 1h or 24h alert.
+    const progress = m => Math.max(0, Math.min(1, (m + 30) / 15)) + Math.max(0, Math.min(1, (m - 60) / 15));
+    const h = harness(t, {
+      close: m => 100 + 2 * sign * progress(m) + (m >= 75 ? 0.1 * sign : 0),
+      reference: (m, symbol) => 100 - sign * (symbol === 'BTC' ? 0.5 : 0.2) * progress(m)
+        - (m >= 75 ? 0.05 * sign : 0)
+    });
+    await h.run();
+    assert.equal(h.posts.length, 1);
+    const post = h.posts[0];
+    assert.match(post.caption, sign > 0 ? /^⚡ Solana выросла на фоне падения BTC и ETH/ : /^⚡ Solana упала на фоне роста BTC и ETH/);
+    assert.match(post.caption, /За час к 12:00 UTC/);
+    assert.match(post.caption, /SOL и BTC -1,00 • SOL и ETH -1,00/);
+    assert.match(post.caption, sign > 0 ? /опережает BTC на 2,50/ : /отстаёт от BTC на 2,50/);
+    assert.equal(post.chat_id, '@solanachanges');
+    assert.equal(post.method, 'sendPhoto');
+    assert.equal(h.state().levels.divergence.direction, sign);
+    await h.run(30);
+    assert.equal(h.posts.length, 1);
+    await h.run(60);
+    assert.equal(h.state().levels.divergence, undefined);
+    await h.run(90);
+    assert.equal(h.posts.length, 2);
+  });
+}
+
+test('divergence requires both benchmarks to move in the opposite direction by at least 0.2%', async t => {
+  const h = harness(t, {
+    close: m => 100 + Math.max(0, Math.min(2, (m + 30) / 10)),
+    reference: (m, symbol) => m < -15 ? 100 : symbol === 'BTC' ? 99 : m < 0 ? 99.81 : 101
+  });
+  await h.run();
+  assert.equal(h.posts.length, 0);
+  assert.equal(h.state().levels.divergence, undefined);
+});
+
+test('a divergence, price jump and turnover surge give one photo with an intact chart link', async t => {
+  const h = harness(t, {
+    close: m => m >= 0 ? 106 : 100,
+    reference: (m, symbol) => m < 0 ? 100 : symbol === 'BTC' ? 99.3 : 99.55,
+    turnover: m => m > -15 ? 1000 : 100
+  });
+  await h.run();
+  assert.equal(h.posts.length, 1);
+  const { caption, caption_entities } = h.posts[0];
+  assert.match(caption, /SOL \+6,00% • BTC -0,70% • ETH -0,45%/);
+  assert.match(caption, /SOL 100,00 → 106,00 USDT/);
+  assert.doesNotMatch(caption, /\+6,00% за час/);
+  assert.match(caption, /Оборот за 15 мин ×10,00/);
+  assert.match(caption, /Корреляция за 7 дней/);
+  assert.ok(caption.length <= 1000);
+  const link = caption_entities.at(-1);
+  assert.equal(caption.slice(link.offset, link.offset + link.length), 'Открыть график');
+});
+
+test('reference failures cannot create a divergence or block valid SOL alerts', async t => {
+  const h = harness(t, {
+    close: m => m >= 0 ? 103 : 100,
+    reference: m => m < 0 ? 100 : 99,
+    turnover: m => m > 15 ? 600 : 100
+  });
+  h.failures.add('ETH');
+  await h.run();
+  assert.match(h.posts[0].caption, /SOL и BTC -1,00/);
+  assert.doesNotMatch(h.posts[0].caption, /ETH|⚡|NaN|undefined/);
+  h.failures.add('BTC');
+  await h.run(30);
+  assert.match(h.posts[1].caption, /Оборот за 15 мин ×6,00/);
+  assert.doesNotMatch(h.posts[1].caption, /BTC|ETH|⚡|NaN|undefined/);
+  assert.equal(h.state().levels.divergence, undefined);
 });
